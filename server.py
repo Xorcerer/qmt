@@ -1671,8 +1671,12 @@ def _reset_shared_memory():
 
 
 def _ensure_shared_memory():
-    if getattr(RUNTIME, 'bridge', None) is not None:
+    bridge = getattr(RUNTIME, 'bridge', None)
+    if isinstance(bridge, SharedMemoryChannel):
         return
+    if bridge is not None:
+        # The loader preserves RUNTIME across reloads, including the old protocol class.
+        _reset_shared_memory()
     try:
         bridge = SharedMemoryChannel(name=SHARED_MEMORY_NAME)
         bridge.open(initialize=False)

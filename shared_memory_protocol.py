@@ -63,7 +63,7 @@ class SharedMemoryChannel(object):
         self.mm = None
         self._lock = threading.Lock()
         self._next_request_id = 1
-        self._abandoned = set()
+        self._active_slots = set()
 
     def open(self, initialize=False):
         if self.mm is not None:
@@ -112,14 +112,6 @@ class SharedMemoryChannel(object):
         heartbeat = self.qmt_heartbeat()
         return heartbeat > 0 and time.time() - heartbeat <= max_age
 
-    def _reclaim_abandoned_locked(self):
-        for index in range(self.slot_count):
-            offset = self._slot_offset(index)
-            request_id, state = struct.unpack_from('<QI', self.mm, offset)
-            if state == STATE_DONE and request_id in self._abandoned:
-                self._abandoned.discard(request_id)
-                struct.pack_into('<I', self.mm, offset + 8, STATE_FREE)
-
     def request(self, payload, timeout=10.0):
         """Send one request and return (HTTP status, decoded response)."""
         request_bytes = json.dumps(payload, ensure_ascii=False,
@@ -127,50 +119,56 @@ class SharedMemoryChannel(object):
         if len(request_bytes) > self.slot_payload_size:
             raise BridgeCapacityError('request exceeds shared-memory slot capacity')
 
-        deadline = time.time() + timeout
+        deadline = time.monotonic() + timeout
         while True:
             with self._lock:
-                self._reclaim_abandoned_locked()
-                slot_index = None
                 for index in range(self.slot_count):
-                    state = struct.unpack_from('<I', self.mm, self._slot_offset(index) + 8)[0]
-                    if state == STATE_FREE:
-                        slot_index = index
-                        break
-                if slot_index is not None:
+                    offset = self._slot_offset(index)
+                    if offset in self._active_slots:
+                        continue
+                    # Only this gateway allocates slots. DONE without a waiter
+                    # is reusable; never overwrite a request QMT might still run.
+                    state = struct.unpack_from('<I', self.mm, offset + 8)[0]
+                    if state not in (STATE_FREE, STATE_DONE):
+                        continue
                     request_id = self._next_request_id
                     self._next_request_id += 1
-                    offset = self._slot_offset(slot_index)
-                    struct.pack_into('<I', self.mm, offset + 8, STATE_CLAIMED)
-                    payload_offset = offset + SLOT_HEADER.size
-                    self.mm[payload_offset:payload_offset + len(request_bytes)] = request_bytes
-                    # Publish only after the ID, payload and length are complete.
-                    SLOT_HEADER.pack_into(self.mm, offset, request_id, STATE_READY,
-                                          len(request_bytes), 0, 0)
+                    self._active_slots.add(offset)
                     break
-            if time.time() >= deadline:
+                else:
+                    offset = None
+            if offset is not None:
+                break
+            if time.monotonic() >= deadline:
                 raise BridgeTimeout('timed out waiting for a shared-memory slot')
             time.sleep(0.001)
 
-        while True:
-            response_id, state, _, response_length, status = SLOT_HEADER.unpack_from(self.mm, offset)
-            if state == STATE_DONE and response_id == request_id:
-                response_bytes = bytes(self.mm[payload_offset:payload_offset + response_length])
-                try:
-                    response = json.loads(response_bytes.decode('utf-8'))
-                except Exception:
-                    response = {'error': 'invalid_bridge_response'}
-                    status = 500
-                with self._lock:
-                    struct.pack_into('<I', self.mm, offset + 8, STATE_FREE)
-                return status, response
-            if time.time() >= deadline:
-                # Do not reclaim a slot that QMT may still be writing. A later
-                # request reclaims it after observing STATE_DONE.
-                with self._lock:
-                    self._abandoned.add(request_id)
-                raise BridgeTimeout('QMT request timed out')
-            time.sleep(0.001)
+        try:
+            payload_offset = offset + SLOT_HEADER.size
+            SLOT_HEADER.pack_into(self.mm, offset, request_id, STATE_CLAIMED,
+                                  len(request_bytes), 0, 0)
+            self.mm[payload_offset:payload_offset + len(request_bytes)] = request_bytes
+            # Publish the low byte last. Repacking the whole header can
+            # transiently expose zeroed fields to the other process.
+            self.mm[offset + 8] = STATE_READY
+            while True:
+                if self.mm[offset + 8] == STATE_DONE:
+                    response_id, _, _, response_length, status = SLOT_HEADER.unpack_from(self.mm, offset)
+                    if response_id != request_id:
+                        raise BridgeError('shared-memory response ID mismatch')
+                    response_bytes = bytes(self.mm[payload_offset:payload_offset + response_length])
+                    self.mm[offset + 8] = STATE_FREE
+                    try:
+                        response = json.loads(response_bytes.decode('utf-8'))
+                    except ValueError:
+                        return 500, {'error': 'invalid_bridge_response'}
+                    return status, response
+                if time.monotonic() >= deadline:
+                    raise BridgeTimeout('QMT request timed out')
+                time.sleep(0.001)
+        finally:
+            with self._lock:
+                self._active_slots.remove(offset)
 
     def process_requests(self, handler, on_error=None):
         """QMT side: process every currently ready slot once."""
@@ -178,10 +176,10 @@ class SharedMemoryChannel(object):
         processed = 0
         for index in range(self.slot_count):
             offset = self._slot_offset(index)
-            request_id, state, request_length = struct.unpack_from('<QII', self.mm, offset)
-            if state != STATE_READY:
+            if self.mm[offset + 8] != STATE_READY:
                 continue
-            struct.pack_into('<I', self.mm, offset + 8, STATE_PROCESSING)
+            self.mm[offset + 8] = STATE_PROCESSING
+            request_length = struct.unpack_from('<I', self.mm, offset + 12)[0]
             payload_offset = offset + SLOT_HEADER.size
             status = 500
             try:
@@ -200,14 +198,15 @@ class SharedMemoryChannel(object):
                 if len(response_bytes) > self.slot_payload_size:
                     status = 500
                     response_bytes = b'{"error":"response_too_large"}'
-                self.mm[payload_offset:payload_offset + len(response_bytes)] = response_bytes
-                # Response state is published last; readers never parse partial JSON.
-                SLOT_HEADER.pack_into(self.mm, offset, request_id, STATE_DONE,
-                                      request_length, len(response_bytes), status)
-                processed += 1
-            except Exception:
+            except (TypeError, ValueError, OverflowError, RecursionError):
                 if on_error is not None:
                     on_error()
+                status = 500
+                response_bytes = b'{"error":"invalid_bridge_response"}'
+            self.mm[payload_offset:payload_offset + len(response_bytes)] = response_bytes
+            struct.pack_into('<II', self.mm, offset + 16, len(response_bytes), status)
+            self.mm[offset + 8] = STATE_DONE
+            processed += 1
         self.update_qmt_heartbeat()
         return processed
 

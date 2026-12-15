@@ -6,7 +6,9 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from shared_memory_protocol import BridgeTimeout, SharedMemoryChannel
+from shared_memory_protocol import (
+    BridgeTimeout, SharedMemoryChannel, SLOT_HEADER, STATE_DONE, STATE_PROCESSING,
+)
 
 
 class SharedMemoryChannelTest(unittest.TestCase):
@@ -77,6 +79,29 @@ class SharedMemoryChannelTest(unittest.TestCase):
         self.start_worker()
         status, payload = self.channel.request(
             {'method': 'GET', 'target': '/health'}, timeout=1)
+        self.assertEqual(200, status)
+        self.assertEqual('/health', payload['target'])
+
+    def test_orphaned_completions_do_not_block_health_or_overwrite_processing(self):
+        mm = self.channel.mm
+        SLOT_HEADER.pack_into(mm, self.channel._slot_offset(0), 819645, STATE_PROCESSING, 90, 0, 0)
+        busy = bytes(mm[self.channel.slots_offset:self.channel._slot_offset(1)])
+        for index in range(1, self.channel.slot_count):
+            SLOT_HEADER.pack_into(mm, self.channel._slot_offset(index), index + 100, STATE_DONE, 35, 88, 200)
+        self.start_worker()
+        self.assertEqual((200, {'target': '/health', 'text': '中文'}),
+                         self.channel.request({'target': '/health'}, timeout=1))
+        self.assertEqual(busy, mm[self.channel.slots_offset:self.channel._slot_offset(1)])
+
+    def test_unserializable_responses_do_not_exhaust_slots(self):
+        errors = []
+        for _ in range(self.channel.slot_count):
+            with self.assertRaises(BridgeTimeout):
+                self.channel.request({'target': '/bad'}, timeout=0.01)
+            self.channel.process_requests(lambda request: (200, object()), lambda: errors.append(True))
+        self.assertEqual(self.channel.slot_count, len(errors))
+        self.start_worker()
+        status, payload = self.channel.request({'target': '/health'}, timeout=1)
         self.assertEqual(200, status)
         self.assertEqual('/health', payload['target'])
 
